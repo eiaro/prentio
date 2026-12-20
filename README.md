@@ -7,7 +7,7 @@
 
 ## What it is
 
-Prentio aims to be a small, standalone print server built on ESP32 hardware
+Prentio aims to be a small, standalone print server built on ESP32-S31 hardware
 and native Rust firmware. It is meant to sit between network printing clients
 and physical printers, with no dedicated computer, Raspberry Pi, or
 proprietary cloud service in between.
@@ -43,16 +43,16 @@ Planned, not implemented:
   diagnostics.
 - Open-source custom PCB hardware.
 
-See [docs/architecture.md](docs/architecture.md) for details and open
+See [docs/architecture.md](docs/architecture.md) for the platform and open
 decisions.
 
 ## Repository layout
 
 | Path | Contents |
 | --- | --- |
-| `firmware/` | Rust firmware (not yet started) |
+| `firmware/` | Rust firmware for the ESP32-S31 (not yet started) |
 | `hardware/` | PCB and hardware design files (not yet started) |
-| `docs/` | Architecture, versioning, compatibility, decision records |
+| `docs/` | Architecture, versioning, compatibility |
 | `LICENSES/` | Full license texts |
 
 Firmware and hardware are versioned independently. See
@@ -65,6 +65,11 @@ Firmware and hardware are versioned independently. See
   [CERN-OHL-W-2.0](LICENSES/CERN-OHL-W-2.0.txt).
 - Everything else, including firmware, tools, and documentation:
   [MIT](LICENSES/MIT.txt).
+
+CERN-OHL-W-2.0 encourages commercial adoption while ensuring that
+distributed modifications to the original hardware design remain open.
+Designs that only connect to the board through its interfaces may use any
+license. MIT keeps the firmware easy to reuse, consistent with Prent.
 
 See [LICENSE](LICENSE) for the exact rules. Third-party material keeps its
 own license.

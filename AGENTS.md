@@ -18,8 +18,7 @@ such as `CLAUDE.md` refer here and must not duplicate it.
 
 - `firmware/`: Rust firmware. MIT.
 - `hardware/`: hardware design files. CERN-OHL-W-2.0.
-- `docs/`: architecture, versioning, compatibility, decisions. MIT.
-- `docs/decisions/`: architecture decision records (ADRs).
+- `docs/`: architecture, versioning, compatibility. MIT.
 
 ## Engineering principles
 
@@ -31,9 +30,20 @@ such as `CLAUDE.md` refer here and must not duplicate it.
 - Prefer established open standards and protocols over proprietary
   alternatives.
 - Do not introduce architectural abstractions without a demonstrated need.
-- Keep documentation synchronized with the implementation in the same change.
-- Record significant architectural decisions as lightweight ADRs in
-  `docs/decisions/`.
+
+## Documentation philosophy
+
+Less is more.
+
+- GitHub Issues are the primary record of tasks, research and decisions.
+- Do not duplicate issue content in repository documentation.
+- README files describe the current state and how to use the software.
+- Document interfaces, constraints and non-obvious implementation details.
+- Do not create ADRs, research reports, planning documents or additional
+  Markdown files unless explicitly requested by the maintainer.
+- Update existing documentation rather than creating new documents.
+- Prefer working code and automated tests over prose.
+- Keep documentation concise, actionable and synchronized with the code.
 
 ## Versioning and hardware
 
