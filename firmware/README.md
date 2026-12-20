@@ -3,8 +3,12 @@
 Native Rust firmware for Prentio, using [Prent](https://github.com/eiaro/prent)
 for printer protocols.
 
-**Status:** not started. No target chip, HAL, or runtime has been chosen; see
-the open decisions in [../docs/architecture.md](../docs/architecture.md).
+**Status:** not started.
+
+Target: ESP32-S31 on the ESP32-S31-Function-CoreBoard-1, Rust `std` on
+ESP-IDF (`riscv32imafc-esp-espidf`, `MCU=esp32s31`). See
+[issue #1](https://github.com/eiaro/prentio/issues/1). Firmware
+must keep working on this board, independently of any custom Prentio PCB.
 
 - Versioning: SemVer, tagged `fw/vX.Y.Z`. See
   [../docs/versioning.md](../docs/versioning.md).

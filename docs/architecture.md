@@ -1,7 +1,7 @@
 # Architecture
 
 > This describes the intended architecture. Nothing here is implemented yet,
-> and it will change as decisions are recorded in [decisions/](decisions/).
+> and it will change as decisions are made in GitHub issues.
 
 ## Overview
 
@@ -43,15 +43,20 @@
 - Dependence on a cloud service or a companion computer.
 - Coupling to Tusj or any other design application.
 
+## Platform
+
+ESP32-S31 on the ESP32-S31-Function-CoreBoard-1, with Rust `std` on ESP-IDF.
+Selected in [issue #1](https://github.com/eiaro/prentio/issues/1).
+The USB printer transport implements `prent::Transport` over the ESP-IDF USB
+Host Library and enforces its own transfer timeouts.
+
 ## Open decisions
 
-Each of these needs an ADR before implementation depends on it:
+Each is decided in a GitHub issue before implementation depends on it:
 
-- ESP32 variant.
-- Rust execution environment (`no_std` or `std`), HAL, and async runtime or
-  RTOS.
-- USB host architecture.
-- Bluetooth scope (Classic, LE, or both).
+- Bluetooth scope and profiles (Classic SPP, LE, or both), after checking
+  Classic support on the board's module.
+- Async runtime or threading model within ESP-IDF.
 - Which document formats are accepted from clients, and where conversion, if
   any, happens.
 - Persistent configuration storage and update mechanism.
