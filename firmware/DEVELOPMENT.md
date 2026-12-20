@@ -102,9 +102,10 @@ On Windows the host target is usually `x86_64-pc-windows-msvc`. The
 `build-std` setting also applies to the host target, so the first run
 builds the standard library.
 
-The build writes `prentio` (the ELF), `bootloader.bin` and
-`partition-table.bin` to
-`<target dir>/riscv32imafc-esp-espidf/<profile>/`.
+The build writes `prentio` (the ELF) and `bootloader.bin` to
+`<target dir>/riscv32imafc-esp-espidf/<profile>/`. It also writes
+`partition-table.bin`, but that is ESP-IDF's single-app default: do not
+flash it. The partition table is `partitions.csv`, passed to espflash.
 
 esp-idf-sys does not rebuild when `[package.metadata.esp-idf-sys]` in
 `Cargo.toml` changes. Run `cargo clean -p esp-idf-sys` after editing it.
@@ -125,11 +126,13 @@ maintainer authorization (see [AGENTS.md](../AGENTS.md)).
 
 Connect the board's USB-UART port (CP2102N). On Windows, install the
 Silicon Labs CP210x driver. On Linux, add your user to the `dialout`
-group. Then run, from the build output directory:
+group. Then run, from the build output directory, with `FW` set to this
+`firmware` directory:
 
 ```sh
 espflash flash --monitor --chip esp32s31 --flash-size 16mb \
-  --bootloader bootloader.bin --partition-table partition-table.bin prentio
+  --bootloader bootloader.bin --partition-table "$FW/partitions.csv" \
+  --partition-table-offset 0x10000 --target-app-partition ota_0 prentio
 ```
 
 Pass ESP-IDF's own bootloader as shown. espflash's built-in ESP32-S31
@@ -139,12 +142,22 @@ To create a flashable image without a board:
 
 ```sh
 espflash save-image --chip esp32s31 --flash-size 16mb --merge \
-  --bootloader bootloader.bin --partition-table partition-table.bin \
+  --bootloader bootloader.bin --partition-table "$FW/partitions.csv" \
+  --partition-table-offset 0x10000 --target-app-partition ota_0 \
   prentio prentio-merged.bin
 ```
 
 `sdkconfig.defaults` sets the board's 16 MB flash. ESP-IDF's 2 MB default
 selects 32 KB MMU pages, which espflash 4.7.0 rejects for the ESP32-S31.
+
+`partitions.csv` has two 4 MB app slots for OTA (`ota_0`, `ota_1`), with
+the table at 0x10000 (see
+[issue #11](https://github.com/eiaro/prentio/issues/11)). The bootloader and the app read the table
+at the offset set in `sdkconfig.defaults`
+(`CONFIG_PARTITION_TABLE_OFFSET`), so `--partition-table-offset` must
+match it, or the board does not boot.
+
+The serial console takes commands: `help`, `status`, and `print <media>`.
 
 ## Prent
 
@@ -161,5 +174,16 @@ prent = { path = "../../prent/crates/prent" }
 
 ## Secrets
 
-Do not commit Wi-Fi credentials or local settings. The firmware has no
-configuration yet.
+Do not commit Wi-Fi credentials or local settings. The firmware reads
+the Wi-Fi network from the build environment; without
+`PRENTIO_WIFI_SSID`, Wi-Fi stays off:
+
+```sh
+export PRENTIO_WIFI_SSID='network'
+export PRENTIO_WIFI_PASSWORD='passphrase'   # omit for an open network
+cargo build
+```
+
+Cargo rebuilds when they change. The credentials are embedded in the
+built ELF and in flash images: do not share those. Do not put the
+variables in `.cargo/config.toml`.

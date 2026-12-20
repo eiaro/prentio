@@ -1,0 +1,10 @@
+# Partition table for the 16 MB flash, with two OTA app slots (#11).
+# The table itself is at 0x10000 (CONFIG_PARTITION_TABLE_OFFSET), leaving
+# the bootloader 0x2000-0x10000. App slots are aligned to 64 KB MMU pages.
+# 0x820000-0x1000000 is left free for data partitions added later.
+# Name,   Type, SubType, Offset,   Size
+nvs,      data, nvs,     0x11000,  0xC000
+otadata,  data, ota,     0x1D000,  0x2000
+phy_init, data, phy,     0x1F000,  0x1000
+ota_0,    app,  ota_0,   0x20000,  0x400000
+ota_1,    app,  ota_1,   0x420000, 0x400000
