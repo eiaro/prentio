@@ -36,7 +36,7 @@ use prent::{Connection, Error, Transport, TransportFactory};
 use prentio_firmware::recovery::{Recovery, Resources, Unavailable};
 use prentio_firmware::usb_request::{self, SETUP_LEN};
 
-use super::{ClientHandle, DeviceHandle, PrinterInterface, Shared};
+use super::{ClientHandle, DeviceHandle, PrinterInterface, Shared, StringDescriptor};
 
 /// OUT buffer: the most print data one `write` accepts.
 const OUT_BUFFER_LEN: usize = 4096;
@@ -58,6 +58,37 @@ impl UsbTransportFactory {
     pub(super) fn new(shared: Arc<Shared>) -> Self {
         Self { shared }
     }
+
+    /// The attached printer, unless none is attached or it is disconnected.
+    pub fn attached(&self) -> Option<AttachedPrinter> {
+        let state = self.shared.lock();
+        let printer = state
+            .printer
+            .as_ref()
+            .filter(|p| !p.gone && !state.stopped)?;
+        let text = |desc: &Option<StringDescriptor>| {
+            desc.as_ref()
+                .map(ToString::to_string)
+                .filter(|text| !text.is_empty())
+        };
+        Some(AttachedPrinter {
+            connection: Connection::Usb {
+                vendor_id: printer.vid,
+                product_id: printer.pid,
+                serial: text(&printer.serial),
+            },
+            manufacturer: text(&printer.manufacturer),
+            product: text(&printer.product),
+        })
+    }
+}
+
+/// An attached printer as Prent sees it: the connection that
+/// [`UsbTransportFactory`] opens, and the USB strings that identify it.
+pub struct AttachedPrinter {
+    pub connection: Connection,
+    pub manufacturer: Option<String>,
+    pub product: Option<String>,
 }
 
 impl TransportFactory for UsbTransportFactory {

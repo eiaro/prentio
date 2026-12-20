@@ -14,3 +14,6 @@ Breaking changes are marked **Breaking**.
   printer interface, bulk IN and OUT transfers, GET_PORT_STATUS, timeouts
   and disconnect handling. A write that fails is never retried. Not yet
   tested on hardware.
+- Manual print test through Prent, on serial console commands only:
+  `status` identifies the attached printer and reads its status, and
+  `print <media>` prints a test label. Not yet tested on hardware.

@@ -247,6 +247,8 @@ struct Printer {
     vid: u16,
     pid: u16,
     serial: Option<StringDescriptor>,
+    manufacturer: Option<StringDescriptor>,
+    product: Option<StringDescriptor>,
     interface: PrinterInterface,
     /// The transfers: lent to the transport while one is open, and
     /// recovering after it until none is in flight and the interface is
@@ -685,8 +687,9 @@ unsafe fn inspect(
 
     let mut info = sys::usb_device_info_t::default();
     esp!(sys::usb_host_device_info(handle, &mut info))?;
-    let serial =
-        (!info.str_desc_serial_num.is_null()).then_some(StringDescriptor(info.str_desc_serial_num));
+    let string =
+        |desc: *const sys::usb_str_desc_t| (!desc.is_null()).then_some(StringDescriptor(desc));
+    let serial = string(info.str_desc_serial_num);
 
     log::info!(
         "USB: device {address}: printer interface {} alt {}, bulk out {:02x} ({} bytes), bulk in {:02x?}",
@@ -706,6 +709,8 @@ unsafe fn inspect(
         vid,
         pid,
         serial,
+        manufacturer: string(info.str_desc_manufacturer),
+        product: string(info.str_desc_product),
         interface: PrinterInterface {
             number: interface.number,
             alternate: interface.alternate,
