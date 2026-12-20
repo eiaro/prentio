@@ -91,7 +91,16 @@ cargo fmt --check
 cargo clippy -- -D warnings
 ```
 
-There are no tests yet. The ESP-IDF target has no test harness.
+The ESP-IDF target has no test harness. Code that does not depend on
+ESP-IDF is in the `lib` target and is tested on the host:
+
+```sh
+cargo test --lib --target "$(rustc -vV | sed -n 's/host: //p')"
+```
+
+On Windows the host target is usually `x86_64-pc-windows-msvc`. The
+`build-std` setting also applies to the host target, so the first run
+builds the standard library.
 
 The build writes `prentio` (the ELF), `bootloader.bin` and
 `partition-table.bin` to
@@ -104,9 +113,10 @@ esp-idf-sys does not rebuild when `[package.metadata.esp-idf-sys]` in
 
 The USB Host Library is the managed component `espressif/usb`.
 esp-idf-sys only generates bindings for it from a component named `usb`,
-so `usb_host_bindings.h` passes the header explicitly. The `usb_host_*`
-functions are available as `esp_idf_svc::sys::usb_host_*`. `src/main.rs`
-fails to compile if they are missing.
+so `usb_host_bindings.h` passes the header explicitly
+([esp-rs/esp-idf#671](https://github.com/esp-rs/esp-idf/issues/671)). The `usb_host_*`
+functions are available as `esp_idf_svc::sys::usb_host_*` and are used in
+`src/usb.rs`, so the build fails if they are missing.
 
 ## Flash and monitor
 

@@ -5,6 +5,11 @@ edition = "2021"
 license = "MIT"
 publish = false
 
+# Code that does not depend on ESP-IDF, tested on the host.
+[lib]
+path = "src/lib.rs"
+bench = false
+
 [[bin]]
 name = "prentio"
 path = "src/main.rs"
@@ -19,12 +24,13 @@ opt-level = "s"
 debug = true
 opt-level = "z"
 
-[dependencies]
+# ESP-IDF only, so that `cargo test --lib` builds for the host.
+[target.'cfg(target_os = "espidf")'.dependencies]
 esp-idf-svc = "=0.54.2"
 log = "0.4"
 
 [build-dependencies]
-embuild = "=0.33.7"
+embuild = { version = "=0.33.7", features = ["espidf"] }
 
 [package.metadata.esp-idf-sys]
 esp_idf_tools_install_dir = "global"
