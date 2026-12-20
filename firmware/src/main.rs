@@ -1,6 +1,6 @@
-mod usb;
-
 use esp_idf_svc::sys;
+
+mod usb;
 
 fn main() {
     sys::link_patches();
@@ -8,7 +8,16 @@ fn main() {
 
     log::info!("Prentio firmware {}", env!("CARGO_PKG_VERSION"));
 
-    if let Err(err) = usb::run() {
-        log::error!("USB host stopped: {err}");
+    // Nothing submits print jobs yet: the factory is kept for the job
+    // handling to come.
+    let (_printers, usb) = match usb::start() {
+        Ok(started) => started,
+        Err(err) => {
+            log::error!("USB host not started: {err}");
+            return;
+        }
+    };
+    if usb.join().is_err() {
+        log::error!("USB host thread panicked");
     }
 }
