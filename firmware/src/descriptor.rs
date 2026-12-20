@@ -11,6 +11,10 @@ const DIRECTION_IN: u8 = 0x80;
 
 pub const CLASS_PRINTER: u8 = 0x07;
 pub const SUBCLASS_PRINTER: u8 = 0x01;
+/// Raw printer data, host to printer only.
+pub const PROTOCOL_UNIDIRECTIONAL: u8 = 0x01;
+/// Raw printer data, with data read back on bulk IN.
+pub const PROTOCOL_BIDIRECTIONAL: u8 = 0x02;
 
 /// The descriptor is malformed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,9 +46,17 @@ pub struct Interface {
 }
 
 impl Interface {
-    /// A printer class interface the host can send data to.
+    /// A raw printer interface the host can send data to. The other printer
+    /// class protocols (IEEE 1284.4, IPP over USB) carry framed traffic, not
+    /// raw printer data.
     pub fn is_printer(&self) -> bool {
-        self.class == CLASS_PRINTER && self.subclass == SUBCLASS_PRINTER && self.bulk_out.is_some()
+        self.class == CLASS_PRINTER
+            && self.subclass == SUBCLASS_PRINTER
+            && matches!(
+                self.protocol,
+                PROTOCOL_UNIDIRECTIONAL | PROTOCOL_BIDIRECTIONAL
+            )
+            && self.bulk_out.is_some()
     }
 }
 
@@ -204,6 +216,8 @@ mod tests {
 
     const PRINTER_BIDIRECTIONAL: [u8; 3] = [CLASS_PRINTER, SUBCLASS_PRINTER, 0x02];
     const PRINTER_UNIDIRECTIONAL: [u8; 3] = [CLASS_PRINTER, SUBCLASS_PRINTER, 0x01];
+    const PRINTER_1284_4: [u8; 3] = [CLASS_PRINTER, SUBCLASS_PRINTER, 0x03];
+    const PRINTER_IPP_USB: [u8; 3] = [CLASS_PRINTER, SUBCLASS_PRINTER, 0x04];
 
     #[test]
     fn bidirectional_printer() {
@@ -291,6 +305,30 @@ mod tests {
         assert_eq!(printer_interface(&no_bulk_out), Ok(None));
 
         assert_eq!(printer_interface(&config(&[])), Ok(None));
+    }
+
+    #[test]
+    fn ignores_non_raw_printer_protocols() {
+        let framed_only = config(&[
+            &interface(0, 0, 2, PRINTER_IPP_USB),
+            &endpoint(0x01, 0x02, 512),
+            &endpoint(0x82, 0x02, 512),
+            &interface(1, 0, 2, PRINTER_1284_4),
+            &endpoint(0x03, 0x02, 512),
+            &endpoint(0x84, 0x02, 512),
+        ]);
+        assert_eq!(printer_interface(&framed_only), Ok(None));
+
+        // IPP over USB has bulk IN, but must not win over raw printing.
+        let both = config(&[
+            &interface(0, 0, 2, PRINTER_IPP_USB),
+            &endpoint(0x01, 0x02, 512),
+            &endpoint(0x82, 0x02, 512),
+            &interface(1, 0, 1, PRINTER_UNIDIRECTIONAL),
+            &endpoint(0x03, 0x02, 512),
+        ]);
+        let printer = printer_interface(&both).unwrap().unwrap();
+        assert_eq!((printer.number, printer.protocol), (1, 0x01));
     }
 
     #[test]

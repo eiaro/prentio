@@ -10,7 +10,9 @@
 
 use core::ffi::c_void;
 use core::{mem, ptr, slice};
-use std::thread;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
 use esp_idf_svc::hal::delay::BLOCK;
 use esp_idf_svc::sys::{self, esp, EspError};
@@ -22,30 +24,80 @@ const MAX_DEVICES: usize = 1;
 const EVENT_QUEUE_LEN: usize = 4;
 const LIBRARY_THREAD_STACK_SIZE: usize = 4096;
 
-/// Installs the USB Host Library and handles devices. Returns only on error.
+/// Installs the USB Host Library and handles devices. Returns only on error,
+/// after uninstalling the library.
 pub fn run() -> Result<(), EspError> {
-    let config = sys::usb_host_config_t {
-        intr_flags: sys::ESP_INTR_FLAG_LEVEL1 as _,
-        // The default: the S31's only USB OTG peripheral, which is high-speed.
-        peripheral_map: 0,
-        ..Default::default()
-    };
-    esp!(unsafe { sys::usb_host_install(&config) })?;
-
-    let spawned = thread::Builder::new()
-        .name("usb-lib".into())
-        .stack_size(LIBRARY_THREAD_STACK_SIZE)
-        .spawn(handle_library_events);
-    if let Err(err) = spawned {
-        log::error!("USB: cannot start the library thread: {err}");
-        esp!(unsafe { sys::usb_host_uninstall() })?;
-        return Err(EspError::from_infallible::<{ sys::ESP_ERR_NO_MEM }>());
-    }
-
+    // Declared first, so dropped after the client: the library can only be
+    // uninstalled once the client has deregistered.
+    let _library = Library::install()?;
     Client::register()?.run()
 }
 
-fn handle_library_events() {
+/// The installed USB Host Library and the thread handling its events.
+/// Dropping it stops the thread and uninstalls the library.
+struct Library {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Library {
+    fn install() -> Result<Self, EspError> {
+        let config = sys::usb_host_config_t {
+            intr_flags: sys::ESP_INTR_FLAG_LEVEL1 as _,
+            // The default: the S31's only USB OTG peripheral, which is high-speed.
+            peripheral_map: 0,
+            ..Default::default()
+        };
+        esp!(unsafe { sys::usb_host_install(&config) })?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let spawned = thread::Builder::new()
+            .name("usb-lib".into())
+            .stack_size(LIBRARY_THREAD_STACK_SIZE)
+            .spawn({
+                let stop = Arc::clone(&stop);
+                move || handle_library_events(&stop)
+            });
+        match spawned {
+            Ok(thread) => Ok(Self {
+                stop,
+                thread: Some(thread),
+            }),
+            Err(err) => {
+                log::error!("USB: cannot start the library thread: {err}");
+                uninstall();
+                Err(EspError::from_infallible::<{ sys::ESP_ERR_NO_MEM }>())
+            }
+        }
+    }
+}
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Err(err) = esp!(unsafe { sys::usb_host_lib_unblock() }) {
+            log::warn!("USB: cannot wake the library thread: {err}");
+        }
+        if let Some(thread) = self.thread.take() {
+            if thread.join().is_err() {
+                log::error!("USB: the library thread panicked");
+            }
+        }
+        uninstall();
+    }
+}
+
+fn uninstall() {
+    if let Err(err) = esp!(unsafe { sys::usb_host_uninstall() }) {
+        log::error!("USB: cannot uninstall the library: {err}");
+    }
+}
+
+/// Handles library events until `stop` is set, then frees all devices so
+/// that the library can be uninstalled. Clients must have closed their
+/// devices first.
+fn handle_library_events(stop: &AtomicBool) {
+    let mut freeing = false;
     loop {
         let mut flags = 0;
         if let Err(err) = esp!(unsafe { sys::usb_host_lib_handle_events(BLOCK, &mut flags) }) {
@@ -57,6 +109,21 @@ fn handle_library_events() {
         }
         if flags & sys::USB_HOST_LIB_EVENT_FLAGS_ALL_FREE != 0 {
             log::debug!("USB: all devices freed");
+            if freeing {
+                return;
+            }
+        }
+        if stop.load(Ordering::Acquire) && !freeing {
+            freeing = true;
+            match esp!(unsafe { sys::usb_host_device_free_all() }) {
+                Ok(()) => return,
+                // Freed once closed: wait for ALL_FREE.
+                Err(err) if err.code() == sys::ESP_ERR_NOT_FINISHED => {}
+                Err(err) => {
+                    log::error!("USB: cannot free devices: {err}");
+                    return;
+                }
+            }
         }
     }
 }
