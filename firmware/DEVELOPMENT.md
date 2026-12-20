@@ -1,9 +1,9 @@
 # Firmware development
 
 How to build the Prentio firmware for the ESP32-S31-Function-CoreBoard-1.
-The build has been verified up to a linked firmware image. Flashing and
-running on hardware have not been verified, because no board is available
-yet.
+Verified on Windows 11 and on Debian 13 (WSL2), from a clean clone, up to a
+linked firmware image. Flashing and running on hardware have not been
+verified, because no board is available yet.
 
 ## Pinned versions
 
@@ -36,16 +36,30 @@ Required on all hosts:
 `rust-toolchain.toml` installs the pinned nightly automatically.
 
 The first build downloads ESP-IDF, its toolchains and a Python environment
-into `~/.espressif`. That takes several GB and some minutes.
+into `~/.espressif`. That takes about 8 GB and some minutes.
+
+**libclang:** the ESP-IDF v6.1.1 clang toolchain ships without libclang.
+As a result, the first build fails in bindgen with
+`Unable to find libclang`. Once that build has installed ESP-IDF, install
+`esp-clang-libs` and set `LIBCLANG_PATH` (see your host below). Then build
+again.
 
 ### Linux
 
-Debian/Ubuntu: `sudo apt install git python3 python3-venv`.
+Debian/Ubuntu: `sudo apt install git python3 python3-venv`. For WSL2,
+clone into the Linux filesystem, not `/mnt/c`.
+
+```sh
+export IDF_PATH=~/.espressif/esp-idf/v6.1.1
+~/.espressif/python_env/idf6.1_py3.*_env/bin/python \
+    $IDF_PATH/tools/idf_tools.py install esp-clang-libs
+export LIBCLANG_PATH=~/.espressif/tools/esp-clang-libs/esp-21.1.3_20260408/esp-clang/lib
+```
 
 ### Windows
 
-Run the commands below in PowerShell. Git Bash/MSYS works for `cargo`, but
-ESP-IDF's `idf_tools.py` refuses to run there.
+Use PowerShell. Git Bash/MSYS works for `cargo`, but ESP-IDF's
+`idf_tools.py` refuses to run there.
 
 - **Python:** if Python is not installed, `uv python install 3.12` gives
   one without admin rights. Add its directory to `PATH` (shown by
@@ -54,10 +68,7 @@ ESP-IDF's `idf_tools.py` refuses to run there.
   88 characters. Set `$env:CARGO_TARGET_DIR = "C:\t"`, or any short path.
   `.cargo/config.toml` sets `CARGO_WORKSPACE_DIR` so that this still
   works.
-- **libclang:** on Windows the ESP-IDF clang toolchain ships without
-  `libclang.dll`, so bindgen fails with `Unable to find libclang`. After the
-  first build has installed ESP-IDF, install `esp-clang-libs` and point
-  bindgen at it:
+- **libclang:**
 
   ```powershell
   $env:IDF_PATH = "$env:USERPROFILE\.espressif\esp-idf\v6.1.1"
@@ -67,8 +78,9 @@ ESP-IDF's `idf_tools.py` refuses to run there.
   $env:PATH = "$env:LIBCLANG_PATH;$env:PATH"
   ```
 
-  The `bin` directory must be on `PATH` because `libclang.dll` depends on
-  the other DLLs in it.
+  The `bin` directory must be on `PATH`, because `libclang.dll` depends on
+  the other DLLs in it. The Python environment's name depends on your
+  Python version.
 
 ## Build and check
 
