@@ -28,6 +28,9 @@ opt-level = "z"
 [target.'cfg(target_os = "espidf")'.dependencies]
 esp-idf-svc = "=0.54.2"
 log = "0.4"
+# Printer protocols and the transport contract. No native discovery: Prentio
+# provides its own transports.
+prent = { git = "https://github.com/eiaro/prent", rev = "2b9e27cbcee20d8651b4b204d4f074c8fe96f40a", default-features = false }
 
 [build-dependencies]
 embuild = { version = "=0.33.7", features = ["espidf"] }

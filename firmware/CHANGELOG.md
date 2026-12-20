@@ -10,3 +10,7 @@ Breaking changes are marked **Breaking**.
 - USB Host: detects devices, logs their descriptors, finds the printer
   interface and its bulk endpoints, and releases devices on disconnect.
   Not yet tested on hardware.
+- USB printer transport for Prent (pinned to `2b9e27c`): claims the raw
+  printer interface, bulk IN and OUT transfers, GET_PORT_STATUS, timeouts
+  and disconnect handling. A write that fails is never retried. Not yet
+  tested on hardware.

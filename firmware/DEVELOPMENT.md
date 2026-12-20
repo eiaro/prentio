@@ -148,10 +148,11 @@ selects 32 KB MMU pages, which espflash 4.7.0 rejects for the ESP32-S31.
 
 ## Prent
 
-Prent does not build for ESP-IDF yet: its mDNS discovery dependency fails
-to compile ([eiaro/prent#69](https://github.com/eiaro/prent/issues/69)).
-Once that is fixed, depend on it with `default-features = false`. To work
-against a local checkout, add an uncommitted `[patch]` override:
+Prent is pinned to a commit in `Cargo.toml`, with `default-features = false`:
+its mDNS discovery does not build for ESP-IDF
+([eiaro/prent#69](https://github.com/eiaro/prent/issues/69)). Prentio
+provides its own USB transport. To work against a local checkout, add an
+uncommitted `[patch]` override:
 
 ```toml
 [patch."https://github.com/eiaro/prent"]

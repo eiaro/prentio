@@ -1,36 +1,88 @@
 //! USB Host on the ESP32-S31's USB OTG high-speed port, through the ESP-IDF
 //! USB Host Library (`espressif/usb`).
 //!
-//! The library's own events are handled on a separate thread. This module is
-//! one client of the library: it opens each new device and logs its
-//! descriptors. It keeps a device with a printer interface open until it is
-//! disconnected, and closes any other device right away. Hub support
-//! (`CONFIG_USB_HOST_HUBS_SUPPORTED`) is off, so only one device can be
-//! attached.
+//! The library's own events are handled on one thread. This firmware's only
+//! client of the library runs on another: it opens each new device and logs
+//! its descriptors. It keeps a device with a raw printer interface open until
+//! it is disconnected, for [`UsbTransportFactory`], and closes any other
+//! device right away. Hub support (`CONFIG_USB_HOST_HUBS_SUPPORTED`) is off,
+//! so only one device can be attached.
+
+mod transport;
 
 use core::ffi::c_void;
+use core::fmt;
 use core::{mem, ptr, slice};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
-use esp_idf_svc::hal::delay::BLOCK;
+use esp_idf_svc::hal::delay::{TickType, BLOCK};
 use esp_idf_svc::sys::{self, esp, EspError};
-use prentio_firmware::descriptor;
+use prentio_firmware::{descriptor, usb_request};
 
-/// Devices kept open at a time: one, on the root port.
-const MAX_DEVICES: usize = 1;
+use transport::Transfers;
+pub use transport::UsbTransportFactory;
+
 /// Client events the library can queue for this client.
 const EVENT_QUEUE_LEN: usize = 4;
+/// Device addresses read when looking for devices that were not opened.
+const MAX_ADDRESSES: usize = 4;
 const LIBRARY_THREAD_STACK_SIZE: usize = 4096;
+const CLIENT_THREAD_STACK_SIZE: usize = 6144;
+/// How often, on shutdown, the library thread waits for devices to be freed.
+const FREE_ROUNDS: u32 = 5;
+const FREE_ROUND_MS: u64 = 200;
+/// How long, on shutdown, the client waits for events between checks for an
+/// open transport.
+const SHUTDOWN_POLL_MS: u64 = 10;
 
-/// Installs the USB Host Library and handles devices. Returns only on error,
-/// after uninstalling the library.
-pub fn run() -> Result<(), EspError> {
-    // Declared first, so dropped after the client: the library can only be
-    // uninstalled once the client has deregistered.
-    let _library = Library::install()?;
-    Client::register()?.run()
+/// Starts USB Host handling on its own thread. Returns the factory for
+/// transports to the attached printer, and the thread, which ends only on
+/// error, after uninstalling the library.
+pub fn start() -> Result<(UsbTransportFactory, JoinHandle<()>), EspError> {
+    let (started, result) = mpsc::sync_channel(1);
+    let thread = thread::Builder::new()
+        .name("usb-client".into())
+        .stack_size(CLIENT_THREAD_STACK_SIZE)
+        .spawn(move || {
+            let library = match Library::install() {
+                Ok(library) => library,
+                Err(err) => {
+                    let _ = started.send(Err(err));
+                    return;
+                }
+            };
+            let client = match Client::register() {
+                Ok(client) => client,
+                Err(err) => {
+                    let _ = started.send(Err(err));
+                    return;
+                }
+            };
+            let _ = started.send(Ok(UsbTransportFactory::new(Arc::clone(&client.shared))));
+            if let Err(err) = client.run() {
+                log::error!("USB: client stopped: {err}");
+            }
+            // The library can only be uninstalled once the client has
+            // deregistered.
+            drop(library);
+        })
+        .map_err(|err| {
+            log::error!("USB: cannot start the client thread: {err}");
+            EspError::from_infallible::<{ sys::ESP_ERR_NO_MEM }>()
+        })?;
+    match result.recv() {
+        Ok(Ok(factory)) => Ok((factory, thread)),
+        Ok(Err(err)) => {
+            let _ = thread.join();
+            Err(err)
+        }
+        Err(_) => {
+            let _ = thread.join();
+            Err(EspError::from_infallible::<{ sys::ESP_FAIL }>())
+        }
+    }
 }
 
 /// The installed USB Host Library and the thread handling its events.
@@ -97,34 +149,144 @@ fn uninstall() {
 /// that the library can be uninstalled. Clients must have closed their
 /// devices first.
 fn handle_library_events(stop: &AtomicBool) {
-    let mut freeing = false;
+    // Rounds left to wait for ALL_FREE, once freeing.
+    let mut freeing: Option<u32> = None;
     loop {
+        let timeout = match freeing {
+            Some(_) => TickType::new_millis(FREE_ROUND_MS).ticks(),
+            None => BLOCK,
+        };
         let mut flags = 0;
-        if let Err(err) = esp!(unsafe { sys::usb_host_lib_handle_events(BLOCK, &mut flags) }) {
-            log::error!("USB: library event handling stopped: {err}");
-            return;
+        match esp!(unsafe { sys::usb_host_lib_handle_events(timeout, &mut flags) }) {
+            Ok(()) => {}
+            Err(err) if err.code() == sys::ESP_ERR_TIMEOUT => {}
+            Err(err) => {
+                log::error!("USB: library event handling stopped: {err}");
+                return;
+            }
         }
         if flags & sys::USB_HOST_LIB_EVENT_FLAGS_NO_CLIENTS != 0 {
             log::debug!("USB: no clients");
         }
         if flags & sys::USB_HOST_LIB_EVENT_FLAGS_ALL_FREE != 0 {
             log::debug!("USB: all devices freed");
-            if freeing {
+            if freeing.is_some() {
                 return;
             }
         }
-        if stop.load(Ordering::Acquire) && !freeing {
-            freeing = true;
-            match esp!(unsafe { sys::usb_host_device_free_all() }) {
-                Ok(()) => return,
-                // Freed once closed: wait for ALL_FREE.
-                Err(err) if err.code() == sys::ESP_ERR_NOT_FINISHED => {}
-                Err(err) => {
-                    log::error!("USB: cannot free devices: {err}");
-                    return;
+        match freeing {
+            Some(0) => {
+                log::error!("USB: devices not freed, the library stays installed");
+                return;
+            }
+            Some(rounds) => freeing = Some(rounds - 1),
+            None if stop.load(Ordering::Acquire) => {
+                match esp!(unsafe { sys::usb_host_device_free_all() }) {
+                    Ok(()) => return,
+                    // Freed once closed: wait for ALL_FREE.
+                    Err(err) if err.code() == sys::ESP_ERR_NOT_FINISHED => {
+                        freeing = Some(FREE_ROUNDS)
+                    }
+                    Err(err) => {
+                        log::error!("USB: cannot free devices: {err}");
+                        return;
+                    }
                 }
             }
+            None => {}
         }
+    }
+}
+
+/// A library handle. The library's functions may be called from any thread,
+/// except where noted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Handle<T>(T);
+
+// SAFETY: see above; the library synchronizes access to its own objects.
+unsafe impl<T> Send for Handle<T> {}
+unsafe impl<T> Sync for Handle<T> {}
+
+type ClientHandle = Handle<sys::usb_host_client_handle_t>;
+type DeviceHandle = Handle<sys::usb_device_handle_t>;
+
+/// State shared by the client thread and the transports.
+struct Shared {
+    client: ClientHandle,
+    state: Mutex<State>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Makes the client thread look at the state again.
+    fn wake_client(&self) {
+        if let Err(err) = esp!(unsafe { sys::usb_host_client_unblock(self.client.0) }) {
+            log::warn!("USB: cannot wake the client: {err}");
+        }
+    }
+}
+
+struct State {
+    /// The client is shutting down: no new transports.
+    stopped: bool,
+    printer: Option<Printer>,
+}
+
+/// An open device with a raw printer interface.
+struct Printer {
+    device: DeviceHandle,
+    address: u8,
+    vid: u16,
+    pid: u16,
+    serial: Option<StringDescriptor>,
+    interface: PrinterInterface,
+    /// The transfers, lent to the transport while one is open.
+    transfers: Option<Transfers>,
+    /// Disconnected while a transport had it open. The client closes it once
+    /// the transport is dropped.
+    gone: bool,
+}
+
+impl Printer {
+    fn in_use(&self) -> bool {
+        self.transfers.is_none()
+    }
+
+    fn serial_eq(&self, serial: &str) -> bool {
+        self.serial
+            .as_ref()
+            .is_some_and(|desc| usb_request::string_eq(desc.bytes(), serial))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PrinterInterface {
+    number: u8,
+    alternate: u8,
+    bulk_out: descriptor::Endpoint,
+    bulk_in: Option<descriptor::Endpoint>,
+}
+
+/// A string descriptor cached by the library, valid while its device is open.
+struct StringDescriptor(*const sys::usb_str_desc_t);
+
+// SAFETY: the library does not change a cached descriptor.
+unsafe impl Send for StringDescriptor {}
+
+impl StringDescriptor {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the descriptor is `bLength` bytes long and lives as long as
+        // the open device that owns `self`.
+        unsafe { slice::from_raw_parts(self.0.cast::<u8>(), (*self.0).bLength.into()) }
+    }
+}
+
+impl fmt::Display for StringDescriptor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        usb_request::string_chars(self.bytes()).try_for_each(|c| fmt::Write::write_char(f, c))
     }
 }
 
@@ -133,9 +295,9 @@ fn handle_library_events(stop: &AtomicBool) {
 struct Events {
     new: [u8; EVENT_QUEUE_LEN],
     new_len: usize,
-    // The library reports a device gone only once, and only if it is open, so
-    // this cannot overflow.
-    gone: [sys::usb_device_handle_t; MAX_DEVICES],
+    // The library reports a device gone only once, and only if it is open.
+    // At most one device is open, so this cannot overflow.
+    gone: [sys::usb_device_handle_t; 1],
     gone_len: usize,
     dropped: usize,
 }
@@ -145,7 +307,7 @@ impl Events {
         Self {
             new: [0; EVENT_QUEUE_LEN],
             new_len: 0,
-            gone: [ptr::null_mut(); MAX_DEVICES],
+            gone: [ptr::null_mut(); 1],
             gone_len: 0,
             dropped: 0,
         }
@@ -188,19 +350,13 @@ unsafe extern "C" fn client_event(msg: *const sys::usb_host_client_event_msg_t, 
     }
 }
 
-struct Device {
-    handle: sys::usb_device_handle_t,
-    address: u8,
-    vid: u16,
-    pid: u16,
-}
-
 struct Client {
-    handle: sys::usb_host_client_handle_t,
+    shared: Arc<Shared>,
     /// Shared with [`client_event`]; only accessed outside
     /// `usb_host_client_handle_events`.
     events: *mut Events,
-    devices: [Option<Device>; MAX_DEVICES],
+    /// A device was not opened because the printer slot was taken.
+    rescan: bool,
 }
 
 impl Client {
@@ -223,20 +379,32 @@ impl Client {
             return Err(err);
         }
         Ok(Self {
-            handle,
+            shared: Arc::new(Shared {
+                client: Handle(handle),
+                state: Mutex::new(State {
+                    stopped: false,
+                    printer: None,
+                }),
+            }),
             events,
-            devices: [const { None }; MAX_DEVICES],
+            rescan: false,
         })
     }
 
+    fn handle(&self) -> sys::usb_host_client_handle_t {
+        self.shared.client.0
+    }
+
+    /// Handles client events, and transfer completions, until an error.
+    /// `usb_host_client_handle_events` must only be called on this thread.
     fn run(mut self) -> Result<(), EspError> {
         loop {
-            esp!(unsafe { sys::usb_host_client_handle_events(self.handle, BLOCK) })?;
+            esp!(unsafe { sys::usb_host_client_handle_events(self.handle(), BLOCK) })?;
             let events = mem::replace(unsafe { &mut *self.events }, Events::new());
             // Gone first, so that a device replaced in the same round gets
             // its slot back.
             for &handle in &events.gone[..events.gone_len] {
-                self.remove(handle);
+                self.remove(Handle(handle));
             }
             for &address in &events.new[..events.new_len] {
                 self.add(address);
@@ -244,56 +412,127 @@ impl Client {
             if events.dropped > 0 {
                 log::warn!("USB: {} events dropped, queue full", events.dropped);
             }
+            self.reap();
         }
     }
 
     fn add(&mut self, address: u8) {
-        let Some(slot) = self.devices.iter().position(Option::is_none) else {
-            log::warn!("USB: device {address} ignored, {MAX_DEVICES} already open");
+        if let Some(printer) = &self.shared.lock().printer {
+            log::warn!(
+                "USB: device {address} ignored until device {} is closed",
+                printer.address
+            );
+            self.rescan = true;
             return;
-        };
+        }
         let mut handle = ptr::null_mut();
         if let Err(err) =
-            esp!(unsafe { sys::usb_host_device_open(self.handle, address, &mut handle) })
+            esp!(unsafe { sys::usb_host_device_open(self.handle(), address, &mut handle) })
         {
             log::warn!("USB: cannot open device {address}: {err}");
             return;
         }
-        match unsafe { inspect(handle, address) } {
-            Ok(Some(device)) => self.devices[slot] = Some(device),
+        let device = Handle(handle);
+        let printer = match unsafe { inspect(handle, address) } {
+            Ok(Some(printer)) => printer,
             Ok(None) => {
-                log::info!("USB: device {address} has no printer interface");
-                self.close(handle, address);
+                log::info!("USB: device {address} has no raw printer interface");
+                self.close(device, address);
+                return;
             }
             Err(err) => {
                 log::warn!("USB: cannot read the descriptors of device {address}: {err}");
-                self.close(handle, address);
+                self.close(device, address);
+                return;
+            }
+        };
+        match Transfers::allocate(printer.interface.bulk_in.is_some()) {
+            Ok(transfers) => {
+                self.shared.lock().printer = Some(Printer {
+                    transfers: Some(transfers),
+                    ..printer
+                })
+            }
+            Err(err) => {
+                log::error!("USB: no memory for the transfers of device {address}: {err}");
+                self.close(device, address);
             }
         }
     }
 
-    fn remove(&mut self, handle: sys::usb_device_handle_t) {
-        let device = self
-            .devices
-            .iter_mut()
-            .find(|device| device.as_ref().is_some_and(|d| d.handle == handle))
-            .and_then(Option::take);
-        match device {
-            Some(device) => {
-                log::info!(
-                    "USB: device {} disconnected ({:04x}:{:04x})",
-                    device.address,
-                    device.vid,
-                    device.pid
-                );
-                self.close(device.handle, device.address);
-            }
-            None => log::warn!("USB: unknown device gone"),
+    /// Handles a disconnected device.
+    fn remove(&mut self, device: DeviceHandle) {
+        let mut state = self.shared.lock();
+        let Some(printer) = state.printer.as_mut().filter(|p| p.device == device) else {
+            log::warn!("USB: unknown device gone");
+            return;
+        };
+        log::info!(
+            "USB: device {} disconnected ({:04x}:{:04x})",
+            printer.address,
+            printer.vid,
+            printer.pid
+        );
+        if printer.in_use() {
+            // Its transfers complete with an error, and the transport fails.
+            printer.gone = true;
+            log::info!(
+                "USB: device {} is closed when its transport is",
+                printer.address
+            );
+        } else if let Some(printer) = state.printer.take() {
+            drop(state);
+            self.close_printer(printer);
         }
     }
 
-    fn close(&self, handle: sys::usb_device_handle_t, address: u8) {
-        if let Err(err) = esp!(unsafe { sys::usb_host_device_close(self.handle, handle) }) {
+    /// Closes a disconnected printer once its transport is dropped, and then
+    /// opens the devices that were ignored meanwhile.
+    fn reap(&mut self) {
+        let reaped = {
+            let mut state = self.shared.lock();
+            match state.printer.take() {
+                Some(printer) if printer.gone && !printer.in_use() => Some(printer),
+                printer => {
+                    state.printer = printer;
+                    None
+                }
+            }
+        };
+        let closed = reaped.map(|printer| {
+            let address = printer.address;
+            self.close_printer(printer);
+            address
+        });
+        if self.rescan && closed.is_some() {
+            self.rescan = false;
+            let mut addresses = [0; MAX_ADDRESSES];
+            let mut count = 0;
+            if let Err(err) = esp!(unsafe {
+                sys::usb_host_device_addr_list_fill(
+                    MAX_ADDRESSES as _,
+                    addresses.as_mut_ptr(),
+                    &mut count,
+                )
+            }) {
+                log::warn!("USB: cannot list devices: {err}");
+                return;
+            }
+            let count = usize::try_from(count).unwrap_or(0).min(MAX_ADDRESSES);
+            for &address in addresses[..count].iter().filter(|&&a| Some(a) != closed) {
+                self.add(address);
+            }
+        }
+    }
+
+    fn close_printer(&self, printer: Printer) {
+        // Before closing: the transfers refer to the device.
+        drop(printer.transfers);
+        self.close(printer.device, printer.address);
+    }
+
+    fn close(&self, device: DeviceHandle, address: u8) {
+        if let Err(err) = esp!(unsafe { sys::usb_host_device_close(self.handle(), device.0) }) {
             log::warn!("USB: cannot close device {address}: {err}");
         }
     }
@@ -301,12 +540,29 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        for i in 0..MAX_DEVICES {
-            if let Some(device) = self.devices[i].take() {
-                self.close(device.handle, device.address);
+        self.shared.lock().stopped = true;
+        // An open transport fails from now on. Wait until it is dropped,
+        // handling events so that its transfers can complete.
+        loop {
+            let mut state = self.shared.lock();
+            if !state.printer.as_ref().is_some_and(Printer::in_use) {
+                let printer = state.printer.take();
+                drop(state);
+                if let Some(printer) = printer {
+                    self.close_printer(printer);
+                }
+                break;
+            }
+            drop(state);
+            let timeout = TickType::new_millis(SHUTDOWN_POLL_MS).ticks();
+            if unsafe { sys::usb_host_client_handle_events(self.handle(), timeout) }
+                != sys::ESP_ERR_TIMEOUT
+            {
+                // Also on an error, so that this does not spin.
+                thread::sleep(core::time::Duration::from_millis(SHUTDOWN_POLL_MS));
             }
         }
-        match esp!(unsafe { sys::usb_host_client_deregister(self.handle) }) {
+        match esp!(unsafe { sys::usb_host_client_deregister(self.handle()) }) {
             // The callback can no longer run.
             Ok(()) => drop(unsafe { Box::from_raw(self.events) }),
             // Leak the events rather than free memory the library may use.
@@ -315,8 +571,8 @@ impl Drop for Client {
     }
 }
 
-/// Logs the descriptors of a device and returns it if it has a printer
-/// interface.
+/// Logs the descriptors of a device and returns it if it has a raw printer
+/// interface. The returned printer has no transfers yet.
 ///
 /// # Safety
 ///
@@ -324,7 +580,7 @@ impl Drop for Client {
 unsafe fn inspect(
     handle: sys::usb_device_handle_t,
     address: u8,
-) -> Result<Option<Device>, EspError> {
+) -> Result<Option<Printer>, EspError> {
     let mut device = ptr::null();
     esp!(sys::usb_host_get_device_descriptor(handle, &mut device))?;
     let device = device.read_unaligned();
@@ -358,20 +614,40 @@ unsafe fn inspect(
         log::warn!("USB: device {address}: malformed configuration descriptor: {err:?}");
         EspError::from_infallible::<{ sys::ESP_ERR_INVALID_RESPONSE }>()
     })?;
-    Ok(printer.map(|printer| {
-        log::info!(
-            "USB: device {address}: printer interface {} alt {}, bulk out {:02x} ({} bytes), bulk in {:02x?}",
-            printer.number,
-            printer.alternate,
-            printer.bulk_out.map_or(0, |e| e.address),
-            printer.bulk_out.map_or(0, |e| e.max_packet_size),
-            printer.bulk_in.map(|e| e.address),
-        );
-        Device {
-            handle,
-            address,
-            vid,
-            pid,
-        }
+    let Some((interface, bulk_out)) = printer.and_then(|i| Some((i, i.bulk_out?))) else {
+        return Ok(None);
+    };
+
+    let mut info = sys::usb_device_info_t::default();
+    esp!(sys::usb_host_device_info(handle, &mut info))?;
+    let serial =
+        (!info.str_desc_serial_num.is_null()).then_some(StringDescriptor(info.str_desc_serial_num));
+
+    log::info!(
+        "USB: device {address}: printer interface {} alt {}, bulk out {:02x} ({} bytes), bulk in {:02x?}",
+        interface.number,
+        interface.alternate,
+        bulk_out.address,
+        bulk_out.max_packet_size,
+        interface.bulk_in.map(|e| e.address),
+    );
+    match &serial {
+        Some(serial) => log::info!("USB: printer usb://0x{vid:04x}:0x{pid:04x}/{serial}"),
+        None => log::info!("USB: printer usb://0x{vid:04x}:0x{pid:04x}, no serial number"),
+    }
+    Ok(Some(Printer {
+        device: Handle(handle),
+        address,
+        vid,
+        pid,
+        serial,
+        interface: PrinterInterface {
+            number: interface.number,
+            alternate: interface.alternate,
+            bulk_out,
+            bulk_in: interface.bulk_in,
+        },
+        transfers: None,
+        gone: false,
     }))
 }
