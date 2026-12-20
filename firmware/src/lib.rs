@@ -3,4 +3,5 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod descriptor;
+pub mod recovery;
 pub mod usb_request;

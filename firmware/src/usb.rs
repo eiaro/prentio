@@ -19,6 +19,7 @@ use std::thread::{self, JoinHandle};
 
 use esp_idf_svc::hal::delay::{TickType, BLOCK};
 use esp_idf_svc::sys::{self, esp, EspError};
+use prentio_firmware::recovery::Availability;
 use prentio_firmware::{descriptor, usb_request};
 
 use transport::Transfers;
@@ -36,6 +37,10 @@ const FREE_ROUND_MS: u64 = 200;
 /// How long, on shutdown, the client waits for events between checks for an
 /// open transport.
 const SHUTDOWN_POLL_MS: u64 = 10;
+/// How many polls, on shutdown, recovery may take.
+const SHUTDOWN_RECOVERY_ROUNDS: u32 = 100;
+/// How often the client retries recovering the printer's transfers.
+const RECOVERY_POLL_MS: u64 = 50;
 
 /// Starts USB Host handling on its own thread. Returns the factory for
 /// transports to the attached printer, and the thread, which ends only on
@@ -243,18 +248,15 @@ struct Printer {
     pid: u16,
     serial: Option<StringDescriptor>,
     interface: PrinterInterface,
-    /// The transfers, lent to the transport while one is open.
-    transfers: Option<Transfers>,
-    /// Disconnected while a transport had it open. The client closes it once
-    /// the transport is dropped.
+    /// The transfers: lent to the transport while one is open, and
+    /// recovering after it until none is in flight and the interface is
+    /// released.
+    io: Availability<Transfers>,
+    /// Disconnected while not available. The client closes it once it is.
     gone: bool,
 }
 
 impl Printer {
-    fn in_use(&self) -> bool {
-        self.transfers.is_none()
-    }
-
     fn serial_eq(&self, serial: &str) -> bool {
         self.serial
             .as_ref()
@@ -399,7 +401,17 @@ impl Client {
     /// `usb_host_client_handle_events` must only be called on this thread.
     fn run(mut self) -> Result<(), EspError> {
         loop {
-            esp!(unsafe { sys::usb_host_client_handle_events(self.handle(), BLOCK) })?;
+            // While recovering, also wake up to retry what has no event:
+            // halting, flushing and releasing.
+            let timeout = if self.recovering() {
+                TickType::new_millis(RECOVERY_POLL_MS).ticks()
+            } else {
+                BLOCK
+            };
+            match esp!(unsafe { sys::usb_host_client_handle_events(self.handle(), timeout) }) {
+                Err(err) if err.code() != sys::ESP_ERR_TIMEOUT => return Err(err),
+                _ => {}
+            }
             let events = mem::replace(unsafe { &mut *self.events }, Events::new());
             // Gone first, so that a device replaced in the same round gets
             // its slot back.
@@ -412,7 +424,40 @@ impl Client {
             if events.dropped > 0 {
                 log::warn!("USB: {} events dropped, queue full", events.dropped);
             }
+            self.recover();
             self.reap();
+        }
+    }
+
+    fn recovering(&self) -> bool {
+        self.shared
+            .lock()
+            .printer
+            .as_ref()
+            .is_some_and(|p| p.io.is_recovering())
+    }
+
+    /// Retries the recovery of the printer's transfers, without blocking:
+    /// their callbacks run on this thread.
+    fn recover(&self) {
+        let mut state = self.shared.lock();
+        let Some(printer) = state.printer.as_mut() else {
+            return;
+        };
+        let Some(recovery) = printer.io.take_recovery() else {
+            return;
+        };
+        let address = printer.address;
+        // Lent meanwhile, so no transport can take it.
+        drop(state);
+        let recovered = recovery.step();
+        if recovered.is_ok() {
+            log::info!("USB: device {address} recovered");
+        }
+        match self.shared.lock().printer.as_mut() {
+            Some(printer) => printer.io.restore(recovered),
+            // Not reached: only this thread removes the printer.
+            None => mem::forget(recovered),
         }
     }
 
@@ -446,12 +491,11 @@ impl Client {
                 return;
             }
         };
-        match Transfers::allocate(printer.interface.bulk_in.is_some()) {
+        match Transfers::allocate(self.shared.client, device, printer.interface) {
             Ok(transfers) => {
-                self.shared.lock().printer = Some(Printer {
-                    transfers: Some(transfers),
-                    ..printer
-                })
+                let mut printer = printer;
+                printer.io.restore(Ok(transfers));
+                self.shared.lock().printer = Some(printer);
             }
             Err(err) => {
                 log::error!("USB: no memory for the transfers of device {address}: {err}");
@@ -473,11 +517,11 @@ impl Client {
             printer.vid,
             printer.pid
         );
-        if printer.in_use() {
-            // Its transfers complete with an error, and the transport fails.
+        if !printer.io.is_available() {
+            // Its transfers complete with an error, and a transport fails.
             printer.gone = true;
             log::info!(
-                "USB: device {} is closed when its transport is",
+                "USB: device {} is closed once its transfers are recovered",
                 printer.address
             );
         } else if let Some(printer) = state.printer.take() {
@@ -486,13 +530,13 @@ impl Client {
         }
     }
 
-    /// Closes a disconnected printer once its transport is dropped, and then
+    /// Closes a disconnected printer once it is available again, and then
     /// opens the devices that were ignored meanwhile.
     fn reap(&mut self) {
         let reaped = {
             let mut state = self.shared.lock();
             match state.printer.take() {
-                Some(printer) if printer.gone && !printer.in_use() => Some(printer),
+                Some(printer) if printer.gone && printer.io.is_available() => Some(printer),
                 printer => {
                     state.printer = printer;
                     None
@@ -525,9 +569,12 @@ impl Client {
         }
     }
 
+    /// Frees the transfers and closes the device. Only once available: no
+    /// transfer in flight, the interface released.
     fn close_printer(&self, printer: Printer) {
+        debug_assert!(printer.io.is_available());
         // Before closing: the transfers refer to the device.
-        drop(printer.transfers);
+        drop(printer.io);
         self.close(printer.device, printer.address);
     }
 
@@ -541,17 +588,35 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.shared.lock().stopped = true;
-        // An open transport fails from now on. Wait until it is dropped,
-        // handling events so that its transfers can complete.
+        // An open transport fails from now on. Wait until it is dropped and
+        // its transfers are recovered, handling events so that they can
+        // complete. Recovery gets a bounded time; then the device stays open.
+        let mut recovery_rounds = SHUTDOWN_RECOVERY_ROUNDS;
         loop {
+            self.recover();
             let mut state = self.shared.lock();
-            if !state.printer.as_ref().is_some_and(Printer::in_use) {
-                let printer = state.printer.take();
-                drop(state);
-                if let Some(printer) = printer {
-                    self.close_printer(printer);
+            match state.printer.as_ref() {
+                None => break,
+                Some(printer) if printer.io.is_available() => {
+                    let printer = state.printer.take();
+                    drop(state);
+                    if let Some(printer) = printer {
+                        self.close_printer(printer);
+                    }
+                    break;
                 }
-                break;
+                Some(printer) if printer.io.is_recovering() => {
+                    if recovery_rounds == 0 {
+                        log::error!(
+                            "USB: device {} not recovered, leaving it open",
+                            printer.address
+                        );
+                        break;
+                    }
+                    recovery_rounds -= 1;
+                }
+                // Lent to a transport.
+                Some(_) => {}
             }
             drop(state);
             let timeout = TickType::new_millis(SHUTDOWN_POLL_MS).ticks();
@@ -647,7 +712,8 @@ unsafe fn inspect(
             bulk_out,
             bulk_in: interface.bulk_in,
         },
-        transfers: None,
+        // Until its transfers are allocated.
+        io: Availability::Lent,
         gone: false,
     }))
 }

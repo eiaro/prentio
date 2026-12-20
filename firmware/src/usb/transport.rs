@@ -9,8 +9,13 @@
 //! until its callback has run. Only then is the buffer read, reused or freed.
 //! A bulk transfer that times out is cancelled (halt and flush) and waited
 //! for. The library cannot cancel a control transfer: one that times out
-//! stays with the printer until it completes. A transfer that never
-//! completes is leaked, never freed.
+//! stays in flight until the device answers or is gone. A transfer that
+//! never completes is leaked, never freed.
+//!
+//! A dropped transport gives the transfers back to the printer, which
+//! becomes available for a new transport only once none is in flight and the
+//! interface is released ([`Recovery`]). Until then, the client thread
+//! retries.
 //!
 //! A write that times out or fails may have sent some of its data. The
 //! transport then refuses further writes, so nothing is sent twice: whether
@@ -20,7 +25,7 @@ use core::ffi::c_int;
 use core::mem::ManuallyDrop;
 use core::ops::Range;
 use core::time::Duration;
-use core::{ptr, slice};
+use core::{mem, ptr, slice};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Instant;
@@ -28,9 +33,10 @@ use std::time::Instant;
 use esp_idf_svc::sys::{self, esp, EspError};
 use prent::transport::TransportCapabilities;
 use prent::{Connection, Error, Transport, TransportFactory};
+use prentio_firmware::recovery::{Recovery, Resources, Unavailable};
 use prentio_firmware::usb_request::{self, SETUP_LEN};
 
-use super::{DeviceHandle, PrinterInterface, Shared};
+use super::{ClientHandle, DeviceHandle, PrinterInterface, Shared};
 
 /// OUT buffer: the most print data one `write` accepts.
 const OUT_BUFFER_LEN: usize = 4096;
@@ -68,20 +74,73 @@ impl TransportFactory for UsbTransportFactory {
 
 /// The transfers of a printer, allocated once per attached printer.
 pub(super) struct Transfers {
+    client: ClientHandle,
+    device: DeviceHandle,
+    interface: PrinterInterface,
     out: Transfer,
     input: Option<Transfer>,
     control: Transfer,
 }
 
 impl Transfers {
-    pub(super) fn allocate(bulk_in: bool) -> Result<Self, EspError> {
+    pub(super) fn allocate(
+        client: ClientHandle,
+        device: DeviceHandle,
+        interface: PrinterInterface,
+    ) -> Result<Self, EspError> {
         Ok(Self {
+            client,
+            device,
+            interface,
             out: Transfer::allocate(OUT_BUFFER_LEN)?,
-            input: bulk_in
-                .then(|| Transfer::allocate(IN_BUFFER_LEN))
+            input: interface
+                .bulk_in
+                .map(|_| Transfer::allocate(IN_BUFFER_LEN))
                 .transpose()?,
             control: Transfer::allocate(CONTROL_BUFFER_LEN)?,
         })
+    }
+
+    /// Cancels the bulk transfers in flight and waits for each.
+    fn cancel(&mut self) {
+        self.out
+            .cancel(self.device, self.interface.bulk_out.address);
+        if let (Some(input), Some(endpoint)) = (self.input.as_mut(), self.interface.bulk_in) {
+            input.cancel(self.device, endpoint.address);
+        }
+    }
+}
+
+/// Runs on the transport's thread when it is dropped, then on the client
+/// thread, which must not block: the callbacks run on it.
+impl Resources for Transfers {
+    fn settle(&mut self) -> bool {
+        let device = self.device;
+        let out = self
+            .out
+            .poll_cancel(device, self.interface.bulk_out.address);
+        let input = match (self.input.as_mut(), self.interface.bulk_in) {
+            (Some(input), Some(endpoint)) => input.poll_cancel(device, endpoint.address),
+            _ => true,
+        };
+        // Control transfers cannot be cancelled: wait for the device.
+        let control = self.control.wait(Duration::ZERO);
+        out && input && control
+    }
+
+    fn release(&mut self) -> bool {
+        match esp!(unsafe {
+            sys::usb_host_interface_release(self.client.0, self.device.0, self.interface.number)
+        }) {
+            Ok(()) => true,
+            Err(err) => {
+                log::debug!(
+                    "USB: cannot release interface {}: {err}",
+                    self.interface.number
+                );
+                false
+            }
+        }
     }
 }
 
@@ -123,12 +182,24 @@ impl Transfer {
         })
     }
 
-    /// The whole buffer, which may be larger than requested. Only while not
-    /// in flight.
-    fn buffer(&mut self) -> &mut [u8] {
-        assert!(!self.in_flight, "transfer buffer used while in flight");
+    /// The whole buffer, which may be larger than requested. An error while
+    /// the transfer is in flight: the library owns the buffer then.
+    fn buffer(&mut self) -> io::Result<&mut [u8]> {
+        self.idle()?;
         // SAFETY: not in flight, so the buffer is not used by the library.
-        unsafe { slice::from_raw_parts_mut((*self.raw).data_buffer, (*self.raw).data_buffer_size) }
+        Ok(unsafe {
+            slice::from_raw_parts_mut((*self.raw).data_buffer, (*self.raw).data_buffer_size)
+        })
+    }
+
+    fn idle(&self) -> io::Result<()> {
+        if self.in_flight {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "USB transfer still in flight",
+            ));
+        }
+        Ok(())
     }
 
     /// Submits the first `len` bytes of the buffer to a bulk endpoint.
@@ -147,8 +218,7 @@ impl Transfer {
         setup: [u8; SETUP_LEN],
         len: usize,
     ) -> io::Result<()> {
-        let buffer = self.buffer();
-        buffer
+        self.buffer()?
             .get_mut(..SETUP_LEN)
             .ok_or(io::ErrorKind::InvalidInput)?
             .copy_from_slice(&setup);
@@ -160,7 +230,7 @@ impl Transfer {
     }
 
     fn prepare(&mut self, device: DeviceHandle, endpoint: u8, len: usize) -> io::Result<()> {
-        if len > self.buffer().len() {
+        if len > self.buffer()?.len() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         // SAFETY: not in flight (checked by `buffer`).
@@ -198,7 +268,7 @@ impl Transfer {
     /// The number of bytes moved by a completed transfer, including a
     /// control request's setup packet.
     fn result(&self) -> io::Result<usize> {
-        assert!(!self.in_flight, "transfer result read while in flight");
+        self.idle()?;
         // SAFETY: not in flight.
         let transfer = unsafe { &*self.raw };
         match transfer.status {
@@ -226,6 +296,20 @@ impl Transfer {
         if !self.wait(CANCEL_TIMEOUT) {
             log::error!("USB: a transfer on endpoint {endpoint:02x} was not cancelled");
         }
+    }
+
+    /// Without blocking: whether the transfer is no longer in flight. If it
+    /// still is, halts and flushes its endpoint again.
+    fn poll_cancel(&mut self, device: DeviceHandle, endpoint: u8) -> bool {
+        if self.wait(Duration::ZERO) {
+            return true;
+        }
+        let cancelled = esp!(unsafe { sys::usb_host_endpoint_halt(device.0, endpoint) })
+            .and_then(|()| esp!(unsafe { sys::usb_host_endpoint_flush(device.0, endpoint) }));
+        if let Err(err) = cancelled {
+            log::debug!("USB: cannot cancel a transfer on endpoint {endpoint:02x}: {err}");
+        }
+        self.wait(Duration::ZERO)
     }
 }
 
@@ -357,10 +441,15 @@ impl UsbTransport {
                     && serial.as_deref().is_none_or(|s| p.serial_eq(s))
             })
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "USB printer not found"))?;
-        let transfers = printer
-            .transfers
-            .take()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::ResourceBusy, "USB printer is in use"))?;
+        let transfers = printer.io.lend().map_err(|unavailable| {
+            io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                match unavailable {
+                    Unavailable::InUse => "USB printer is in use",
+                    Unavailable::Recovering => "USB printer is recovering from a failed transfer",
+                },
+            )
+        })?;
         // From here on, dropping the transport gives the transfers back.
         let mut transport = Self {
             shared: Arc::clone(shared),
@@ -445,18 +534,20 @@ impl UsbTransport {
             return Err(io::ErrorKind::TimedOut.into());
         }
         let received = control.result()?.saturating_sub(SETUP_LEN).min(len);
-        Ok(&control.buffer()[SETUP_LEN..SETUP_LEN + received])
+        Ok(&control.buffer()?[SETUP_LEN..SETUP_LEN + received])
     }
 
-    fn read_unread(&mut self, buffer: &mut [u8]) -> usize {
+    fn read_unread(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let unread = self.unread.clone();
-        let Some(input) = self.transfers().input.as_mut() else {
-            return 0;
-        };
+        let input = self
+            .transfers()
+            .input
+            .as_mut()
+            .ok_or(io::ErrorKind::Unsupported)?;
         let len = buffer.len().min(unread.len());
-        buffer[..len].copy_from_slice(&input.buffer()[unread.start..unread.start + len]);
+        buffer[..len].copy_from_slice(&input.buffer()?[unread.start..unread.start + len]);
         self.unread.start += len;
-        len
+        Ok(len)
     }
 }
 
@@ -499,11 +590,12 @@ impl Transport for UsbTransport {
         self.check_connected()?;
         let (device, endpoint) = (self.device, self.interface.bulk_out);
         let out = &mut self.transfers().out;
+        let buffer = out.buffer()?;
         let len = bytes.len().min(usb_request::out_transfer_len(
-            out.buffer().len(),
+            buffer.len(),
             endpoint.max_packet_size,
         ));
-        out.buffer()[..len].copy_from_slice(&bytes[..len]);
+        buffer[..len].copy_from_slice(&bytes[..len]);
         // Nothing is sent if submitting fails.
         out.submit(device, endpoint.address, len)?;
         let result = match deadline.remaining() {
@@ -533,7 +625,7 @@ impl Transport for UsbTransport {
             return Ok(0);
         }
         if !self.unread.is_empty() {
-            return Ok(self.read_unread(buffer));
+            return self.read_unread(buffer);
         }
         let deadline = Deadline::new(timeout)?;
         if self.read_failed {
@@ -554,7 +646,7 @@ impl Transport for UsbTransport {
             if !input.in_flight {
                 let len = usb_request::in_transfer_len(
                     buffer.len(),
-                    input.buffer().len(),
+                    input.buffer()?.len(),
                     endpoint.max_packet_size,
                 )
                 .ok_or(io::ErrorKind::InvalidData)?;
@@ -568,7 +660,7 @@ impl Transport for UsbTransport {
                 Ok(0) => continue,
                 Ok(received) => {
                     self.unread = 0..received;
-                    return Ok(self.read_unread(buffer));
+                    return self.read_unread(buffer);
                 }
                 Err(err) => {
                     self.read_failed = true;
@@ -584,34 +676,29 @@ impl Drop for UsbTransport {
         let Some(mut transfers) = self.transfers.take() else {
             return;
         };
-        let (device, interface) = (self.device, self.interface);
-        transfers.out.cancel(device, interface.bulk_out.address);
-        if let (Some(input), Some(endpoint)) = (transfers.input.as_mut(), interface.bulk_in) {
-            input.cancel(device, endpoint.address);
+        transfers.cancel();
+        // Available again only once no transfer is in flight and the
+        // interface is released. Otherwise the client thread retries.
+        let recovered = Recovery::new(transfers, self.claimed).step();
+        let recovering = recovered.is_err();
+        if recovering {
+            log::warn!(
+                "USB: printer unavailable until its transfers end and its interface is released"
+            );
         }
-        if self.claimed {
-            if let Err(err) = esp!(unsafe {
-                sys::usb_host_interface_release(self.shared.client.0, device.0, interface.number)
-            }) {
-                log::error!("USB: cannot release interface {}: {err}", interface.number);
-            }
-        }
-        // A control request may still be in flight: the printer keeps it.
         let mut state = self.shared.lock();
-        let wake = state.stopped;
-        match state.printer.as_mut().filter(|p| p.device == device) {
+        let wake = recovering || state.stopped;
+        match state.printer.as_mut().filter(|p| p.device == self.device) {
             Some(printer) => {
-                printer.transfers = Some(transfers);
+                printer.io.restore(recovered);
                 if wake || printer.gone {
                     drop(state);
                     self.shared.wake_client();
                 }
             }
-            // Not reached: the client keeps a printer while it is in use.
-            None => {
-                drop(state);
-                drop(transfers);
-            }
+            // Not reached: the client keeps a printer while it is lent. Leak
+            // rather than free transfers that may be in flight.
+            None => mem::forget(recovered),
         }
     }
 }
