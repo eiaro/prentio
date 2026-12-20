@@ -1,0 +1,6 @@
+# Rust std on the main task needs more than the ESP-IDF default stack.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8000
+
+# ESP32-S31-Function-CoreBoard-1 (ESP32-S31-WROOM-3) has 16 MB flash. This
+# also selects 64 KB MMU pages, which espflash requires for the ESP32-S31.
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y

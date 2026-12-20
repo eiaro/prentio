@@ -1,0 +1,5 @@
+# Newer nightlies cannot build `std` for ESP-IDF yet; this is the nightly
+# esp-rs CI pins (esp-rs/esp-idf `.github/workflows/ci.yml`).
+[toolchain]
+channel = "nightly-2026-10-19"
+components = ["rust-src", "rustfmt", "clippy"]

@@ -1,5 +1,6 @@
 # Rust build output
 target/
+.embuild/
 
 # Secrets and local configuration
 .env
