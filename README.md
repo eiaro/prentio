@@ -50,7 +50,7 @@ decisions.
 
 | Path | Contents |
 | --- | --- |
-| `firmware/` | Rust firmware for the ESP32-S31 (not yet started) |
+| `firmware/` | Rust firmware for the ESP32-S31 ([development setup](firmware/DEVELOPMENT.md)) |
 | `hardware/` | PCB and hardware design files (not yet started) |
 | `docs/` | Architecture, versioning, compatibility |
 | `LICENSES/` | Full license texts |

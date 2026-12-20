@@ -1,0 +1,18 @@
+[build]
+target = "riscv32imafc-esp-espidf"
+
+[target.riscv32imafc-esp-espidf]
+linker = "ldproxy"
+# picolibc is the default libc since ESP-IDF v6.0.
+rustflags = ["--cfg", "espidf_time64", "--cfg", "espidf_picolibc"]
+
+[unstable]
+build-std = ["std", "panic_abort"]
+
+[env]
+# The ESP32-S31 shares the riscv32imafc target with the ESP32-P4.
+MCU = "esp32s31"
+ESP_IDF_VERSION = "v6.1.1"
+# esp-idf-sys reads this crate's metadata from here, also when
+# CARGO_TARGET_DIR points elsewhere (needed on Windows, see DEVELOPMENT.md).
+CARGO_WORKSPACE_DIR = { value = "", relative = true }
