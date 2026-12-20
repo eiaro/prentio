@@ -1,0 +1,29 @@
+Copyright (c) 2026 Ronny Eia
+
+Prentio is distributed under two licenses, selected by file location.
+
+Hardware design files
+---------------------
+Everything under the hardware/ directory is licensed under the
+CERN Open Hardware Licence Version 2 - Weakly Reciprocal.
+
+  SPDX-License-Identifier: CERN-OHL-W-2.0
+  Full text: LICENSES/CERN-OHL-W-2.0.txt
+
+This covers original schematics, PCB layouts, symbols, footprints,
+mechanical models, bills of materials, fabrication and assembly outputs,
+and the documentation that accompanies them.
+
+Everything else
+---------------
+All other files, including firmware, tools, and project documentation,
+are licensed under the MIT License.
+
+  SPDX-License-Identifier: MIT
+  Full text: LICENSES/MIT.txt
+
+Exceptions
+----------
+A file that carries its own SPDX-License-Identifier or license notice is
+governed by that notice. Third-party material keeps its original license
+and must be identified as such where it is included.

@@ -1,0 +1,23 @@
+# Rust build output
+target/
+
+# Secrets and local configuration
+.env
+.env.*
+*.pem
+*.key
+secrets.*
+.claude/settings.local.json
+
+# Editors and operating systems
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Hardware: add CAD-tool specific backup and lock-file patterns when a tool
+# is chosen. Never ignore design sources or release manufacturing outputs
+# (Gerber, drill, pick-and-place, BOM).
