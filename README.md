@@ -52,7 +52,7 @@ decisions.
 | --- | --- |
 | `firmware/` | Rust firmware for the ESP32-S31 (not yet started) |
 | `hardware/` | PCB and hardware design files (not yet started) |
-| `docs/` | Architecture, versioning, compatibility, decision records |
+| `docs/` | Architecture, versioning, compatibility |
 | `LICENSES/` | Full license texts |
 
 Firmware and hardware are versioned independently. See
