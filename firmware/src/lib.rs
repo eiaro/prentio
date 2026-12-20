@@ -7,3 +7,4 @@ pub mod descriptor;
 pub mod pattern;
 pub mod recovery;
 pub mod usb_request;
+pub mod wifi;

@@ -17,3 +17,9 @@ Breaking changes are marked **Breaking**.
 - Manual print test through Prent, on serial console commands only:
   `status` identifies the attached printer and reads its status, and
   `print <media>` prints a test label. Not yet tested on hardware.
+- Wi-Fi station with DHCP and automatic reconnection (backoff 1 s to
+  60 s), with credentials from the build environment. Not yet tested on
+  hardware.
+- **Breaking:** new partition table (`partitions.csv`) with two 4 MB OTA
+  app slots, at 0x10000 instead of 0x8000. Flash with the updated
+  espflash command in DEVELOPMENT.md.

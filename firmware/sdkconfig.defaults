@@ -4,3 +4,12 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8000
 # ESP32-S31-Function-CoreBoard-1 (ESP32-S31-WROOM-3) has 16 MB flash. This
 # also selects 64 KB MMU pages, which espflash requires for the ESP32-S31.
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+
+# The partition table (partitions.csv) is at 0x10000, so that the
+# bootloader can grow up to 56 KB. espflash must write it there too:
+# --partition-table-offset 0x10000. The CSV itself is passed to espflash;
+# esp-idf-sys does not build it in.
+CONFIG_PARTITION_TABLE_OFFSET=0x10000
+
+# The DHCP host name.
+CONFIG_LWIP_LOCAL_HOSTNAME="prentio"
